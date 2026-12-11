@@ -19,6 +19,7 @@ import javax.swing.text.StyleConstants;
 import javax.swing.text.StyledDocument;
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Desktop;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -29,6 +30,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.time.format.DateTimeFormatter;
@@ -51,6 +53,7 @@ import java.util.Map;
 public class ChatClient extends JFrame {
 
     private static final String PUBLIC_OPTION = "Public (Everyone)";
+    private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm");
 
     // Distinct, readable colors assigned to users as they appear in chat
@@ -76,6 +79,7 @@ public class ChatClient extends JFrame {
 
     private final String username;
     private final String serverHost;
+    private final int serverPort;
 
     // Collections: Maps each username to a distinct display color
     private final Map<String, Color> userColorMap = new HashMap<>();
@@ -105,8 +109,20 @@ public class ChatClient extends JFrame {
      * @param serverHost hostname or IP of the ChatServer (default "localhost")
      */
     public ChatClient(String username, String serverHost) {
+        this(username, serverHost, ChatServer.PORT);
+    }
+
+    /**
+     * Constructs the Swing chat window for the given user, server host, and port.
+     *
+     * @param username   chat display name
+     * @param serverHost hostname or IP of the ChatServer (default "localhost")
+     * @param serverPort TCP port of the ChatServer (default ChatServer.PORT)
+     */
+    public ChatClient(String username, String serverHost, int serverPort) {
         this.username = username;
         this.serverHost = serverHost;
+        this.serverPort = serverPort;
         initUI();
     }
 
@@ -129,9 +145,9 @@ public class ChatClient extends JFrame {
                 BorderFactory.createEmptyBorder(8, 12, 8, 12)
         ));
 
-        userLabel = new JLabel("● Logged in as: " + username + "  (" + serverHost + ":" + ChatServer.PORT + ")");
+        userLabel = new JLabel("● Connecting to " + serverHost + ":" + serverPort + "...");
         userLabel.setFont(new Font("SansSerif", Font.BOLD, 13));
-        userLabel.setForeground(COLOR_ONLINE);
+        userLabel.setForeground(COLOR_SYSTEM);
 
         usersButton = new JButton("Users");
         usersButton.setToolTipText("Show online users (/users)");
@@ -221,7 +237,8 @@ public class ChatClient extends JFrame {
      */
     public boolean connect() {
         try {
-            socket = new Socket(serverHost, ChatServer.PORT);
+            socket = new Socket();
+            socket.connect(new InetSocketAddress(serverHost, serverPort), CONNECT_TIMEOUT_MS);
 
             // Flush ObjectOutputStream header before creating ObjectInputStream
             out = new ObjectOutputStream(socket.getOutputStream());
@@ -239,16 +256,51 @@ public class ChatClient extends JFrame {
 
             return true;
         } catch (IOException e) {
-            JOptionPane.showMessageDialog(
+            closeResources();
+            String errorMsg = "Could not connect to server at " + serverHost + ":" + serverPort
+                    + ".\nPlease verify that ChatServer is running and reachable on port " + serverPort
+                    + ".\nDetails: " + e.getMessage();
+            Runnable showDialog = () -> JOptionPane.showMessageDialog(
                     this,
-                    "Could not connect to server at " + serverHost + ":" + ChatServer.PORT
-                            + ".\nPlease verify that ChatServer is running.\nDetails: " + e.getMessage(),
+                    errorMsg,
                     "Connection Refused",
                     JOptionPane.ERROR_MESSAGE
             );
-            closeResources();
+            if (SwingUtilities.isEventDispatchThread()) {
+                showDialog.run();
+            } else {
+                try {
+                    SwingUtilities.invokeAndWait(showDialog);
+                } catch (Exception ignored) {
+                }
+            }
             return false;
         }
+    }
+
+    /**
+     * Connects to the server off the Swing EDT so the chat window stays responsive
+     * and never freezes while waiting on TCP connection/timeout.
+     */
+    private void connectAsync() {
+        setControlsEnabled(false);
+        Thread connectThread = new Thread(() -> {
+            boolean ok = connect();
+            SwingUtilities.invokeLater(() -> {
+                if (ok) {
+                    userLabel.setForeground(COLOR_ONLINE);
+                    userLabel.setText("● Logged in as: " + username + "  (" + serverHost + ":" + serverPort + ")");
+                    setControlsEnabled(true);
+                    bringWindowToFront(this);
+                    inputField.requestFocusInWindow();
+                } else {
+                    dispose();
+                    System.exit(1);
+                }
+            });
+        }, "ServerConnect-" + username);
+        connectThread.setDaemon(true);
+        connectThread.start();
     }
 
     /**
@@ -411,12 +463,16 @@ public class ChatClient extends JFrame {
         });
     }
 
+    private void setControlsEnabled(boolean enabled) {
+        inputField.setEnabled(enabled);
+        sendButton.setEnabled(enabled);
+        usersButton.setEnabled(enabled);
+        quitButton.setEnabled(enabled);
+        recipientDropdown.setEnabled(enabled);
+    }
+
     private void disableControls() {
-        inputField.setEnabled(false);
-        sendButton.setEnabled(false);
-        usersButton.setEnabled(false);
-        quitButton.setEnabled(false);
-        recipientDropdown.setEnabled(false);
+        setControlsEnabled(false);
         userLabel.setForeground(COLOR_OFFLINE);
         userLabel.setText("● Disconnected (" + username + ")");
     }
@@ -549,6 +605,54 @@ public class ChatClient extends JFrame {
     }
 
     /**
+     * Requests macOS/desktop foreground focus and brings the chat window above
+     * any terminal or IDE window.
+     */
+    private static void bringAppToFront() {
+        try {
+            if (Desktop.isDesktopSupported()) {
+                Desktop.getDesktop().requestForeground(true);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void bringWindowToFront(JFrame frame) {
+        bringAppToFront();
+        if ((frame.getExtendedState() & JFrame.ICONIFIED) != 0) {
+            frame.setExtendedState(frame.getExtendedState() & ~JFrame.ICONIFIED);
+        }
+        frame.setAlwaysOnTop(true);
+        frame.toFront();
+        frame.requestFocus();
+        frame.setAlwaysOnTop(false);
+    }
+
+    /**
+     * Parses an optional ":port" suffix from an IPv4/hostname entry.
+     */
+    private static String[] parseHostAndPort(String rawHost) {
+        String host = rawHost == null ? "" : rawHost.trim();
+        if (host.isEmpty()) {
+            return new String[]{"localhost", String.valueOf(ChatServer.PORT)};
+        }
+        int firstColon = host.indexOf(':');
+        int lastColon = host.lastIndexOf(':');
+        if (firstColon > 0 && firstColon == lastColon) {
+            String hostPart = host.substring(0, firstColon).trim();
+            String portPart = host.substring(firstColon + 1).trim();
+            try {
+                int parsedPort = Integer.parseInt(portPart);
+                if (!hostPart.isEmpty() && parsedPort >= 1 && parsedPort <= 65535) {
+                    return new String[]{hostPart, String.valueOf(parsedPort)};
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return new String[]{host, String.valueOf(ChatServer.PORT)};
+    }
+
+    /**
      * Entry point for each ChatClient JVM process.
      *
      * @param args command-line arguments (unused)
@@ -560,20 +664,19 @@ public class ChatClient extends JFrame {
         }
 
         SwingUtilities.invokeLater(() -> {
+            bringAppToFront();
             String[] details = promptLoginDetails();
             if (details == null) {
                 System.exit(0);
                 return;
             }
 
-            ChatClient client = new ChatClient(details[0], details[1]);
-            if (client.connect()) {
-                client.setVisible(true);
-                client.inputField.requestFocusInWindow();
-            } else {
-                client.dispose();
-                System.exit(1);
-            }
+            String[] hostAndPort = parseHostAndPort(details[1]);
+            int port = Integer.parseInt(hostAndPort[1]);
+            ChatClient client = new ChatClient(details[0], hostAndPort[0], port);
+            client.setVisible(true);
+            bringWindowToFront(client);
+            client.connectAsync();
         });
     }
 }
